@@ -21,15 +21,16 @@ not intended to be exposed beyond the local setup network.
 ## Configuration portal security
 
 After the ESP32 successfully joins the configured WPA2 network, the
-`SolarDashboard-Setup` access point and setup web page are disabled. A
-configuration status page remains available at the ESP32's assigned Wi-Fi IP
-address. It shows the connected SSID and current IP address.
+setup web page is disabled and the ESP32 remains connected to the configured
+WPA2 network as a station; it does not restart the `SolarDashboard-Setup`
+access point. A configuration status page remains available at the ESP32's
+assigned Wi-Fi IP address. It shows the connected SSID and current IP address.
 
 On that status page, enter the Hoymiles inverter serial number configured
 during initial setup to re-enable `SolarDashboard-Setup` and the setup web page
-for 10 minutes. The setup access point is then disabled automatically again
-when the time window expires or after the new settings are saved and the device
-restarts.
+for 10 minutes. Access ends automatically after 10 minutes or after the new
+settings are saved and the device restarts. The ESP32 does not leave its
+configured WPA2 network.
 
 ## Solar Overview
 

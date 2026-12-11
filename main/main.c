@@ -599,23 +599,8 @@ static esp_err_t activate_setup_portal(void)
 {
     s_portal_active = true;
     s_portal_expires_us = esp_timer_get_time() + PORTAL_ACTIVE_TIME_US;
-
-    wifi_config_t ap_config = {0};
-    memcpy(ap_config.ap.ssid, "SolarDashboard-Setup",
-           sizeof("SolarDashboard-Setup") - 1);
-    ap_config.ap.ssid_len = sizeof("SolarDashboard-Setup") - 1;
-    ap_config.ap.channel = 1;
-    ap_config.ap.max_connection = 4;
-    ap_config.ap.authmode = WIFI_AUTH_OPEN;
-
-    esp_err_t err = esp_wifi_set_mode(WIFI_MODE_APSTA);
-    if (err == ESP_OK) {
-        err = esp_wifi_set_config(WIFI_IF_AP, &ap_config);
-    }
-    if (err == ESP_OK) {
-        ESP_LOGI(TAG, "Setup portal enabled for 10 minutes");
-    }
-    return err;
+    ESP_LOGI(TAG, "Setup web page enabled for 10 minutes on the joined Wi-Fi network");
+    return ESP_OK;
 }
 
 static esp_err_t enable_setup_handler(httpd_req_t *request)
@@ -657,12 +642,6 @@ static esp_err_t enable_setup_handler(httpd_req_t *request)
     }
 
     err = activate_setup_portal();
-    if (err != ESP_OK) {
-        s_portal_active = false;
-        s_portal_expires_us = 0;
-        return httpd_resp_send_err(request, HTTPD_500_INTERNAL_SERVER_ERROR,
-                                   "Could not enable setup portal");
-    }
 
     httpd_resp_set_status(request, "303 See Other");
     httpd_resp_set_hdr(request, "Location", "/setup");
@@ -678,7 +657,6 @@ static void disable_setup_portal(void)
     }
     s_portal_active = false;
     s_portal_expires_us = 0;
-    ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
     ESP_LOGI(TAG, "Configuration portal disabled");
 }
 
@@ -803,7 +781,6 @@ static void wifi_event_handler(void *argument, esp_event_base_t event_base,
 
 static void start_wifi(const app_config_t *app_config)
 {
-    s_ap_netif = esp_netif_create_default_wifi_ap();
     s_sta_netif = esp_netif_create_default_wifi_sta();
     wifi_init_config_t init_config = WIFI_INIT_CONFIG_DEFAULT();
     ESP_ERROR_CHECK(esp_wifi_init(&init_config));
@@ -812,18 +789,9 @@ static void start_wifi(const app_config_t *app_config)
     ESP_ERROR_CHECK(esp_event_handler_register(IP_EVENT, IP_EVENT_STA_GOT_IP,
                                                wifi_event_handler, NULL));
 
-    wifi_config_t ap_config = {0};
-    memcpy(ap_config.ap.ssid, "SolarDashboard-Setup",
-           sizeof("SolarDashboard-Setup") - 1);
-    ap_config.ap.ssid_len = sizeof("SolarDashboard-Setup") - 1;
-    ap_config.ap.channel = 1;
-    ap_config.ap.max_connection = 4;
-    ap_config.ap.authmode = WIFI_AUTH_OPEN;
-
-    ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_APSTA));
-    ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_AP, &ap_config));
     ESP_ERROR_CHECK(esp_netif_set_hostname(s_sta_netif, "SolarDashboard"));
     if (has_complete_config(app_config)) {
+        ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
         wifi_config_t sta_config = {0};
         memcpy(sta_config.sta.ssid, app_config->wifi_ssid,
                strlen(app_config->wifi_ssid));
@@ -831,10 +799,22 @@ static void start_wifi(const app_config_t *app_config)
                strlen(app_config->wifi_password));
         sta_config.sta.threshold.authmode = WIFI_AUTH_WPA2_PSK;
         ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &sta_config));
+    } else {
+        s_ap_netif = esp_netif_create_default_wifi_ap();
+        wifi_config_t ap_config = {0};
+        memcpy(ap_config.ap.ssid, "SolarDashboard-Setup",
+               sizeof("SolarDashboard-Setup") - 1);
+        ap_config.ap.ssid_len = sizeof("SolarDashboard-Setup") - 1;
+        ap_config.ap.channel = 1;
+        ap_config.ap.max_connection = 4;
+        ap_config.ap.authmode = WIFI_AUTH_OPEN;
+        ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_APSTA));
+        ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_AP, &ap_config));
+        ESP_LOGI(TAG, "Initial setup portal ready at http://192.168.4.1 "
+                      "(Wi-Fi: SolarDashboard-Setup)");
     }
     ESP_ERROR_CHECK(esp_wifi_start());
 
-    ESP_LOGI(TAG, "Setup portal ready at http://192.168.4.1 (Wi-Fi: SolarDashboard-Setup)");
     if (has_complete_config(app_config)) {
         ESP_ERROR_CHECK(esp_wifi_connect());
     }
