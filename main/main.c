@@ -29,6 +29,7 @@
 #define CHART_SAMPLE_INTERVAL_US (5LL * 60LL * 1000000LL)
 #define DISPLAY_LOOP_INTERVAL_MS 100
 #define PAGE_ROTATE_INTERVAL_US (12LL * 1000000LL)
+#define PORTAL_ACTIVE_TIME_US (10LL * 60LL * 1000000LL)
 
 static const char *TAG = "solar_dashboard";
 
@@ -50,6 +51,11 @@ typedef struct {
 static app_config_t s_app_config;
 static EventGroupHandle_t s_wifi_events;
 static http_response_buffer_t s_http_response;
+static esp_netif_t *s_ap_netif;
+static esp_netif_t *s_sta_netif;
+static bool s_portal_active;
+static bool s_wifi_joined;
+static int64_t s_portal_expires_us;
 
 static const char setup_page[] =
     "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">"
@@ -513,11 +519,168 @@ static void restart_task(void *argument)
 static esp_err_t root_handler(httpd_req_t *request)
 {
     httpd_resp_set_type(request, "text/html; charset=utf-8");
+    httpd_resp_set_hdr(request, "Cache-Control", "no-store");
+
+    if (s_wifi_joined && has_complete_config(&s_app_config)) {
+        char ip_text[16] = "N/A";
+        char ssid_text[33] = "N/A";
+        if (s_sta_netif != NULL) {
+            esp_netif_ip_info_t ip_info;
+            if (esp_netif_get_ip_info(s_sta_netif, &ip_info) == ESP_OK) {
+                snprintf(ip_text, sizeof(ip_text), IPSTR,
+                         IP2STR(&ip_info.ip));
+            }
+        }
+        wifi_config_t wifi_config;
+        memset(&wifi_config, 0, sizeof(wifi_config));
+        if (esp_wifi_get_config(WIFI_IF_STA, &wifi_config) == ESP_OK) {
+            memcpy(ssid_text, wifi_config.sta.ssid,
+                   sizeof(wifi_config.sta.ssid));
+            ssid_text[sizeof(ssid_text) - 1] = '\0';
+        }
+
+        char page[2200];
+        int length = snprintf(
+            page, sizeof(page),
+            "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">"
+            "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
+            "<title>Solar Dashboard Configuration</title><style>"
+            "body{font:16px system-ui,sans-serif;max-width:560px;margin:2rem auto;"
+            "padding:0 1rem;color:#17212b;background:#f3f6f8}"
+            "main{background:white;padding:1.5rem;border-radius:12px;"
+            "box-shadow:0 2px 14px #18304418}"
+            "h1{font-size:1.5rem;margin-top:0}dl{display:grid;"
+            "grid-template-columns:auto 1fr;gap:.6rem 1rem}"
+            "dt{font-weight:700}dd{margin:0}label{display:block;"
+            "font-weight:600;margin-top:1.2rem}"
+            "input{box-sizing:border-box;width:100%%;padding:.7rem;"
+            "margin-top:.35rem;border:1px solid #aebbc5;"
+            "border-radius:6px;font:inherit}"
+            "button{margin-top:1.2rem;padding:.8rem 1rem;background:#087f5b;"
+            "color:white;border:0;border-radius:6px;font:inherit;"
+            "font-weight:700}p{line-height:1.5;color:#46545f}</style></head>"
+            "<body><main><h1>Solar Dashboard configuration</h1>"
+            "<dl><dt>Wi-Fi SSID</dt><dd>%s</dd>"
+            "<dt>IP address</dt><dd>%s</dd></dl>"
+            "<form method=\"post\" action=\"/enable-setup\">"
+            "<label>Hoymiles serial number (password)"
+            "<input name=\"password\" type=\"password\" maxlength=\"32\" "
+            "autocomplete=\"current-password\" required></label>"
+            "<button type=\"submit\">Enable setup for 10 minutes</button>"
+            "</form><p>The setup page is disabled while this device remains "
+            "connected to Wi-Fi.</p></main></body></html>",
+            ssid_text, ip_text);
+        if (length < 0 || (size_t)length >= sizeof(page)) {
+            return httpd_resp_send_err(request, HTTPD_500_INTERNAL_SERVER_ERROR,
+                                       "Could not build configuration page");
+        }
+        return httpd_resp_send(request, page, HTTPD_RESP_USE_STRLEN);
+    }
+
+    if (s_portal_active) {
+        return httpd_resp_send(request, setup_page, HTTPD_RESP_USE_STRLEN);
+    }
+    return httpd_resp_send_err(request, HTTPD_403_FORBIDDEN,
+                               "Configuration is disabled");
+}
+
+static esp_err_t setup_page_handler(httpd_req_t *request)
+{
+    httpd_resp_set_hdr(request, "Cache-Control", "no-store");
+    if (!s_portal_active) {
+        return httpd_resp_send_err(request, HTTPD_403_FORBIDDEN,
+                                   "Configuration window has expired");
+    }
+    httpd_resp_set_type(request, "text/html; charset=utf-8");
     return httpd_resp_send(request, setup_page, HTTPD_RESP_USE_STRLEN);
+}
+
+static esp_err_t enable_setup_handler(httpd_req_t *request)
+{
+    httpd_resp_set_hdr(request, "Cache-Control", "no-store");
+    if (request->content_len <= 0 || request->content_len > 256) {
+        return httpd_resp_send_err(request, HTTPD_400_BAD_REQUEST,
+                                   "Invalid form size");
+    }
+
+    char body[257];
+    int received = httpd_req_recv(request, body, request->content_len);
+    if (received != (int)request->content_len) {
+        return httpd_resp_send_err(request, HTTPD_400_BAD_REQUEST,
+                                   "Could not read form");
+    }
+    body[received] = '\0';
+
+    char key[32] = {0};
+    char password[33] = {0};
+    char *separator = strchr(body, '=');
+    if (separator == NULL) {
+        return httpd_resp_send_err(request, HTTPD_400_BAD_REQUEST,
+                                   "Invalid form");
+    }
+    size_t key_length = (size_t)(separator - body);
+    esp_err_t err = decode_component(body, key_length, key, sizeof(key));
+    if (err != ESP_OK ||
+        decode_component(separator + 1,
+                          strlen(separator + 1), password,
+                          sizeof(password)) != ESP_OK ||
+        strcmp(key, "password") != 0 ||
+        s_app_config.hoymiles_serial[0] == '\0' ||
+        strcmp(password, s_app_config.hoymiles_serial) != 0) {
+        httpd_resp_set_status(request, "401 Unauthorized");
+        httpd_resp_set_type(request, "text/plain");
+        return httpd_resp_sendstr(request,
+                                  "Incorrect Hoymiles serial number");
+    }
+
+    s_portal_active = true;
+    s_portal_expires_us = esp_timer_get_time() + PORTAL_ACTIVE_TIME_US;
+    wifi_config_t ap_config = {0};
+    memcpy(ap_config.ap.ssid, "SolarDashboard-Setup",
+           sizeof("SolarDashboard-Setup") - 1);
+    ap_config.ap.ssid_len = sizeof("SolarDashboard-Setup") - 1;
+    ap_config.ap.channel = 1;
+    ap_config.ap.max_connection = 4;
+    ap_config.ap.authmode = WIFI_AUTH_OPEN;
+    ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_APSTA));
+    ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_AP, &ap_config));
+
+    httpd_resp_set_status(request, "303 See Other");
+    httpd_resp_set_hdr(request, "Location", "/setup");
+    httpd_resp_set_type(request, "text/plain");
+    return httpd_resp_sendstr(request,
+                              "Setup enabled for 10 minutes");
+}
+
+static void disable_setup_portal(void)
+{
+    if (!s_portal_active) {
+        return;
+    }
+    s_portal_active = false;
+    s_portal_expires_us = 0;
+    ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
+    ESP_LOGI(TAG, "Configuration portal disabled");
+}
+
+static void portal_expiry_task(void *argument)
+{
+    (void)argument;
+    while (true) {
+        if (s_portal_active && s_portal_expires_us != 0 &&
+            esp_timer_get_time() >= s_portal_expires_us) {
+            disable_setup_portal();
+        }
+        vTaskDelay(pdMS_TO_TICKS(1000));
+    }
 }
 
 static esp_err_t save_handler(httpd_req_t *request)
 {
+    if (!s_portal_active) {
+        return httpd_resp_send_err(request, HTTPD_403_FORBIDDEN,
+                                   "Configuration window is closed");
+    }
     if (request->content_len == 0 || request->content_len > FORM_BODY_MAX) {
         return httpd_resp_send_err(request, HTTPD_400_BAD_REQUEST,
                                    "Invalid form size");
@@ -563,7 +726,7 @@ static esp_err_t save_handler(httpd_req_t *request)
         "<title>Settings saved</title><body style=\"font:16px system-ui;"
         "max-width:34rem;margin:3rem auto;padding:0 1rem\"><h1>Settings "
         "saved</h1><p>The device is restarting and will connect to your "
-        "Wi-Fi network. The setup access point will remain available.</p>"
+        "Wi-Fi network. The setup page will be disabled after joining.</p>"
         "</body></html>");
     if (err == ESP_OK) {
         BaseType_t created = xTaskCreate(restart_task, "restart", 2048, NULL, 5, NULL);
@@ -578,17 +741,25 @@ static esp_err_t save_handler(httpd_req_t *request)
 static httpd_handle_t start_web_server(void)
 {
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
-    config.max_uri_handlers = 4;
+    config.max_uri_handlers = 6;
     httpd_handle_t server = NULL;
     ESP_ERROR_CHECK(httpd_start(&server, &config));
 
     const httpd_uri_t root_uri = {
         .uri = "/", .method = HTTP_GET, .handler = root_handler, .user_ctx = NULL
     };
+    const httpd_uri_t setup_uri = {
+        .uri = "/setup", .method = HTTP_GET, .handler = setup_page_handler, .user_ctx = NULL
+    };
+    const httpd_uri_t enable_uri = {
+        .uri = "/enable-setup", .method = HTTP_POST, .handler = enable_setup_handler, .user_ctx = NULL
+    };
     const httpd_uri_t save_uri = {
         .uri = "/save", .method = HTTP_POST, .handler = save_handler, .user_ctx = NULL
     };
     ESP_ERROR_CHECK(httpd_register_uri_handler(server, &root_uri));
+    ESP_ERROR_CHECK(httpd_register_uri_handler(server, &setup_uri));
+    ESP_ERROR_CHECK(httpd_register_uri_handler(server, &enable_uri));
     ESP_ERROR_CHECK(httpd_register_uri_handler(server, &save_uri));
     return server;
 }
@@ -599,19 +770,22 @@ static void wifi_event_handler(void *argument, esp_event_base_t event_base,
     (void)argument;
     if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_DISCONNECTED) {
         xEventGroupClearBits(s_wifi_events, WIFI_CONNECTED_BIT);
+        s_wifi_joined = false;
         ESP_LOGW(TAG, "Wi-Fi connection lost; retrying");
         esp_wifi_connect();
     } else if (event_base == IP_EVENT && event_id == IP_EVENT_STA_GOT_IP) {
         ip_event_got_ip_t *event = (ip_event_got_ip_t *)event_data;
         ESP_LOGI(TAG, "Wi-Fi connected; device IP: " IPSTR, IP2STR(&event->ip_info.ip));
+        s_wifi_joined = true;
         xEventGroupSetBits(s_wifi_events, WIFI_CONNECTED_BIT);
+        disable_setup_portal();
     }
 }
 
 static void start_wifi(const app_config_t *app_config)
 {
-    esp_netif_t *ap_netif = esp_netif_create_default_wifi_ap();
-    esp_netif_t *sta_netif = esp_netif_create_default_wifi_sta();
+    s_ap_netif = esp_netif_create_default_wifi_ap();
+    s_sta_netif = esp_netif_create_default_wifi_sta();
     wifi_init_config_t init_config = WIFI_INIT_CONFIG_DEFAULT();
     ESP_ERROR_CHECK(esp_wifi_init(&init_config));
     ESP_ERROR_CHECK(esp_event_handler_register(WIFI_EVENT, ESP_EVENT_ANY_ID,
@@ -629,7 +803,7 @@ static void start_wifi(const app_config_t *app_config)
 
     ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_APSTA));
     ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_AP, &ap_config));
-    ESP_ERROR_CHECK(esp_netif_set_hostname(sta_netif, "SolarDashboard"));
+    ESP_ERROR_CHECK(esp_netif_set_hostname(s_sta_netif, "SolarDashboard"));
     if (has_complete_config(app_config)) {
         wifi_config_t sta_config = {0};
         memcpy(sta_config.sta.ssid, app_config->wifi_ssid,
@@ -645,7 +819,6 @@ static void start_wifi(const app_config_t *app_config)
     if (has_complete_config(app_config)) {
         ESP_ERROR_CHECK(esp_wifi_connect());
     }
-    (void)ap_netif;
 }
 
 static void record_chart_sample(int32_t *samples, size_t *sample_count,
@@ -766,6 +939,7 @@ void app_main(void)
     ESP_ERROR_CHECK(solar_display_init());
 
     ESP_ERROR_CHECK(load_config(&s_app_config));
+    s_portal_active = !has_complete_config(&s_app_config);
     s_wifi_events = xEventGroupCreate();
     if (s_wifi_events == NULL) {
         ESP_ERROR_CHECK(ESP_ERR_NO_MEM);
@@ -773,6 +947,11 @@ void app_main(void)
     start_wifi(&s_app_config);
     (void)start_web_server();
 
+    BaseType_t portal_task_created =
+        xTaskCreate(portal_expiry_task, "portal_expiry", 4096, NULL, 3, NULL);
+    if (portal_task_created != pdPASS) {
+        ESP_ERROR_CHECK(ESP_FAIL);
+    }
     BaseType_t created = xTaskCreate(solar_display_task, "solar_display",
                                      8192, NULL, 4, NULL);
     if (created != pdPASS) {

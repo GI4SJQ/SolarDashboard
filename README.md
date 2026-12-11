@@ -18,6 +18,19 @@ production data from OpenDTU-onBattery.
 Settings are stored in the ESP32's NVS partition. The portal uses HTTP and is
 not intended to be exposed beyond the local setup network.
 
+## Configuration portal security
+
+After the ESP32 successfully joins the configured WPA2 network, the
+`SolarDashboard-Setup` access point and setup web page are disabled. A
+configuration status page remains available at the ESP32's assigned Wi-Fi IP
+address. It shows the connected SSID and current IP address.
+
+On that status page, enter the Hoymiles inverter serial number configured
+during initial setup to re-enable `SolarDashboard-Setup` and the setup web page
+for 10 minutes. The setup access point is then disabled automatically again
+when the time window expires or after the new settings are saved and the device
+restarts.
+
 ## Solar Overview
 
 The 320x240 display shows inverter lifetime yield, today's yield, grid power,
