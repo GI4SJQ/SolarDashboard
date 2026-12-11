@@ -11,8 +11,7 @@
 
 typedef enum {
     SOLAR_DISPLAY_PAGE_OVERVIEW,
-    SOLAR_DISPLAY_PAGE_STRINGS,
-    SOLAR_DISPLAY_PAGE_NETWORK
+    SOLAR_DISPLAY_PAGE_STRINGS
 } solar_display_page_t;
 
 typedef struct {
@@ -32,10 +31,6 @@ typedef struct {
     float yield_day_wh;
     float inverter_power_w;
     float grid_power_w;
-    char wifi_ssid[33];
-    char ip_address[16];
-    bool portal_active;
-    int portal_remaining_seconds;
     solar_inverter_string_data_t strings[SOLAR_INVERTER_STRING_COUNT];
 } solar_display_data_t;
 

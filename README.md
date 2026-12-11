@@ -27,10 +27,10 @@ access point. A configuration status page remains available at the ESP32's
 assigned Wi-Fi IP address. It shows the connected SSID and current IP address.
 
 On that status page, enter the Hoymiles inverter serial number configured
-during initial setup to re-enable `SolarDashboard-Setup` and the setup web page
+during initial setup to enable the setup web page on the joined WPA2 network
 for 10 minutes. Access ends automatically after 10 minutes or after the new
-settings are saved and the device restarts. The ESP32 does not leave its
-configured WPA2 network.
+settings are saved and the device restarts. The ESP32 does not leave or restart
+its configured WPA2 network.
 
 ## Solar Overview
 
@@ -43,11 +43,9 @@ The lower graph plots inverter power using 5-minute samples across a rolling
 after a reboot and fills in over the next 24 hours.
 
 The display also includes a string-details page with power, daily yield, and
-lifetime yield for up to four inverter DC strings, plus a network page showing
-the connected Wi-Fi SSID and assigned IP address. The network page has an
-**Enable Web Page** button that opens the setup portal for 10 minutes. The
-three pages rotate every 12 seconds; tapping the touchscreen switches pages
-immediately and restarts the rotation timer.
+lifetime yield for up to four inverter DC strings. The two pages rotate every
+12 seconds; tapping the touchscreen switches pages immediately and restarts
+the rotation timer.
 
 Grid power is read from OpenDTU-onBattery's `power_meter.Power` field in the
 status response. The Power Meter must be enabled and configured in OpenDTU.
