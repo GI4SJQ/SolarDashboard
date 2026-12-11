@@ -595,6 +595,29 @@ static esp_err_t setup_page_handler(httpd_req_t *request)
     return httpd_resp_send(request, setup_page, HTTPD_RESP_USE_STRLEN);
 }
 
+static esp_err_t activate_setup_portal(void)
+{
+    s_portal_active = true;
+    s_portal_expires_us = esp_timer_get_time() + PORTAL_ACTIVE_TIME_US;
+
+    wifi_config_t ap_config = {0};
+    memcpy(ap_config.ap.ssid, "SolarDashboard-Setup",
+           sizeof("SolarDashboard-Setup") - 1);
+    ap_config.ap.ssid_len = sizeof("SolarDashboard-Setup") - 1;
+    ap_config.ap.channel = 1;
+    ap_config.ap.max_connection = 4;
+    ap_config.ap.authmode = WIFI_AUTH_OPEN;
+
+    esp_err_t err = esp_wifi_set_mode(WIFI_MODE_APSTA);
+    if (err == ESP_OK) {
+        err = esp_wifi_set_config(WIFI_IF_AP, &ap_config);
+    }
+    if (err == ESP_OK) {
+        ESP_LOGI(TAG, "Setup portal enabled for 10 minutes");
+    }
+    return err;
+}
+
 static esp_err_t enable_setup_handler(httpd_req_t *request)
 {
     httpd_resp_set_hdr(request, "Cache-Control", "no-store");
@@ -633,17 +656,13 @@ static esp_err_t enable_setup_handler(httpd_req_t *request)
                                   "Incorrect Hoymiles serial number");
     }
 
-    s_portal_active = true;
-    s_portal_expires_us = esp_timer_get_time() + PORTAL_ACTIVE_TIME_US;
-    wifi_config_t ap_config = {0};
-    memcpy(ap_config.ap.ssid, "SolarDashboard-Setup",
-           sizeof("SolarDashboard-Setup") - 1);
-    ap_config.ap.ssid_len = sizeof("SolarDashboard-Setup") - 1;
-    ap_config.ap.channel = 1;
-    ap_config.ap.max_connection = 4;
-    ap_config.ap.authmode = WIFI_AUTH_OPEN;
-    ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_APSTA));
-    ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_AP, &ap_config));
+    err = activate_setup_portal();
+    if (err != ESP_OK) {
+        s_portal_active = false;
+        s_portal_expires_us = 0;
+        return httpd_resp_send_err(request, HTTPD_500_INTERNAL_SERVER_ERROR,
+                                   "Could not enable setup portal");
+    }
 
     httpd_resp_set_status(request, "303 See Other");
     httpd_resp_set_hdr(request, "Location", "/setup");
@@ -847,6 +866,7 @@ static void solar_display_task(void *argument)
     size_t oldest_sample = 0;
     int64_t last_sample_time_us = 0;
     int64_t next_telemetry_time_us = 0;
+    int64_t next_network_refresh_us = 0;
     int64_t next_page_change_us =
         esp_timer_get_time() + PAGE_ROTATE_INTERVAL_US;
     solar_display_page_t page = SOLAR_DISPLAY_PAGE_OVERVIEW;
@@ -854,18 +874,60 @@ static void solar_display_task(void *argument)
 
     while (true) {
         int64_t now_us = esp_timer_get_time();
+        if (now_us >= next_network_refresh_us) {
+            display_data.ip_address[0] = '\0';
+            display_data.wifi_ssid[0] = '\0';
+            if (s_sta_netif != NULL) {
+                esp_netif_ip_info_t ip_info;
+                if (esp_netif_get_ip_info(s_sta_netif, &ip_info) == ESP_OK &&
+                    ip_info.ip.addr != 0) {
+                    snprintf(display_data.ip_address,
+                             sizeof(display_data.ip_address), IPSTR,
+                             IP2STR(&ip_info.ip));
+                }
+            }
+            wifi_config_t wifi_config;
+            memset(&wifi_config, 0, sizeof(wifi_config));
+            if (esp_wifi_get_config(WIFI_IF_STA, &wifi_config) == ESP_OK) {
+                memcpy(display_data.wifi_ssid, wifi_config.sta.ssid,
+                       sizeof(wifi_config.sta.ssid));
+                display_data.wifi_ssid[sizeof(display_data.wifi_ssid) - 1] = '\0';
+            }
+            display_data.portal_active = s_portal_active;
+            display_data.portal_remaining_seconds = 0;
+            if (s_portal_active && s_portal_expires_us > now_us) {
+                display_data.portal_remaining_seconds =
+                    (int)((s_portal_expires_us - now_us +
+                           1000000LL - 1) / 1000000LL);
+            }
+            next_network_refresh_us = now_us + 1000000LL;
+            screen_dirty = true;
+        }
         if (solar_display_poll_touch()) {
-            page = page == SOLAR_DISPLAY_PAGE_OVERVIEW
-                       ? SOLAR_DISPLAY_PAGE_STRINGS
-                       : SOLAR_DISPLAY_PAGE_OVERVIEW;
+            if (page == SOLAR_DISPLAY_PAGE_NETWORK) {
+                if (!s_portal_active && s_wifi_joined) {
+                    esp_err_t err = activate_setup_portal();
+                    if (err != ESP_OK) {
+                        ESP_LOGE(TAG, "Could not enable setup portal from display");
+                    }
+                }
+            } else if (page == SOLAR_DISPLAY_PAGE_OVERVIEW) {
+                page = SOLAR_DISPLAY_PAGE_STRINGS;
+            } else {
+                page = SOLAR_DISPLAY_PAGE_NETWORK;
+            }
             next_page_change_us = now_us + PAGE_ROTATE_INTERVAL_US;
             screen_dirty = true;
         }
 
         if (now_us >= next_page_change_us) {
-            page = page == SOLAR_DISPLAY_PAGE_OVERVIEW
-                       ? SOLAR_DISPLAY_PAGE_STRINGS
-                       : SOLAR_DISPLAY_PAGE_OVERVIEW;
+            if (page == SOLAR_DISPLAY_PAGE_OVERVIEW) {
+                page = SOLAR_DISPLAY_PAGE_STRINGS;
+            } else if (page == SOLAR_DISPLAY_PAGE_STRINGS) {
+                page = SOLAR_DISPLAY_PAGE_NETWORK;
+            } else {
+                page = SOLAR_DISPLAY_PAGE_OVERVIEW;
+            }
             next_page_change_us = now_us + PAGE_ROTATE_INTERVAL_US;
             screen_dirty = true;
         }

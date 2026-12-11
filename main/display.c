@@ -392,6 +392,36 @@ static void render_scene(const solar_display_data_t *data,
 {
     char value[24];
 
+    if (page == SOLAR_DISPLAY_PAGE_NETWORK) {
+        draw_text(12, 7, "NETWORK", COLOR_WHITE, 2);
+        draw_text(249, 11, "DEVICE", COLOR_CYAN, 1);
+
+        fill_rect(12, 35, 296, 67, COLOR_CARD);
+        draw_text(24, 46, "WI-FI SSID", COLOR_MUTED, 1);
+        draw_text(24, 65,
+                  data->wifi_ssid[0] ? data->wifi_ssid : "NOT CONNECTED",
+                  COLOR_WHITE, 2);
+
+        fill_rect(12, 112, 296, 67, COLOR_CARD);
+        draw_text(24, 123, "IP ADDRESS", COLOR_MUTED, 1);
+        draw_text(24, 142,
+                  data->ip_address[0] ? data->ip_address : "NOT AVAILABLE",
+                  COLOR_CYAN, 2);
+
+        fill_rect(40, 190, 240, 40,
+                  data->portal_active ? COLOR_GREEN : COLOR_BLUE);
+        if (data->portal_active) {
+            snprintf(value, sizeof(value), "PORTAL %u:%02u",
+                     (unsigned)(data->portal_remaining_seconds / 60),
+                     (unsigned)(data->portal_remaining_seconds % 60));
+        } else {
+            snprintf(value, sizeof(value), "ENABLE WEB PAGE");
+        }
+        draw_text(72, 204, value, COLOR_WHITE, 2);
+        draw_text(112, 231, "TAP TO SWITCH", COLOR_MUTED, 1);
+        return;
+    }
+
     if (page == SOLAR_DISPLAY_PAGE_STRINGS) {
         draw_text(12, 7, "INVERTER STRINGS", COLOR_WHITE, 2);
         draw_text(249, 11, data->dtu_online ? "ONLINE" : "OFFLINE",
@@ -514,7 +544,8 @@ esp_err_t solar_display_render(const solar_display_data_t *data,
     if (data == NULL || (sample_count > 0 && samples == NULL) ||
         sample_count > SOLAR_CHART_SAMPLE_COUNT ||
         (page != SOLAR_DISPLAY_PAGE_OVERVIEW &&
-         page != SOLAR_DISPLAY_PAGE_STRINGS)) {
+         page != SOLAR_DISPLAY_PAGE_STRINGS &&
+         page != SOLAR_DISPLAY_PAGE_NETWORK)) {
         return ESP_ERR_INVALID_ARG;
     }
 
